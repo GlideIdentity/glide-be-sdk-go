@@ -131,6 +131,11 @@ type APIError struct {
 
 	// RetryAfter is the number of seconds to wait before retrying (for rate limits and temporary carrier unavailability)
 	RetryAfter int
+
+	// NetworkCheck is the same-network result for a desktop parent's failed
+	// verify or get-phone, when the desktop prepare stamped NetworkOrigin.
+	// Nil on every other error.
+	NetworkCheck *NetworkCheck
 }
 
 // Error implements the error interface.
@@ -254,18 +259,19 @@ func newAPIError(resp *errorResponse, status int, retryAfter int) *APIError {
 	}
 
 	return &APIError{
-		Err:        sentinel,
-		Code:       code,
-		Message:    resp.Message,
-		Status:     status,
-		RequestID:  resp.RequestID,
-		SessionKey: resp.SessionKey,
-		TraceID:    resp.TraceID,
-		SpanID:     resp.SpanID,
-		Timestamp:  resp.Timestamp,
-		Service:    resp.Service,
-		Details:    details,
-		RetryAfter: retryAfter,
+		Err:          sentinel,
+		Code:         code,
+		Message:      resp.Message,
+		Status:       status,
+		RequestID:    resp.RequestID,
+		SessionKey:   resp.SessionKey,
+		TraceID:      resp.TraceID,
+		SpanID:       resp.SpanID,
+		Timestamp:    resp.Timestamp,
+		Service:      resp.Service,
+		Details:      details,
+		RetryAfter:   retryAfter,
+		NetworkCheck: resp.NetworkCheck,
 	}
 }
 

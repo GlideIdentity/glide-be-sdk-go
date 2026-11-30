@@ -97,6 +97,23 @@ func (c *Client) validateReportRequest(req *ReportInvocationRequest) error {
 	return nil
 }
 
+// validateStageRequest requires session_id, stage, and an attempt of at least 1.
+func (c *Client) validateStageRequest(req *StageRequest) error {
+	if req == nil {
+		return ErrNilRequest
+	}
+	if req.SessionID == "" {
+		return ErrMissingSessionID
+	}
+	if req.Stage == "" {
+		return fmt.Errorf("%w: stage is required", ErrValidation)
+	}
+	if req.Attempt < 1 {
+		return fmt.Errorf("%w: attempt must be at least 1", ErrValidation)
+	}
+	return nil
+}
+
 // validateCompleteRequest validates a CompleteRequest for device-bound sessions.
 // Returns specific error codes per field:
 //   - session_key missing → ErrValidation (400)

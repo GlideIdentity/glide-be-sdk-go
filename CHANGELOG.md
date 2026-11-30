@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-11-30
+
+### Added
+
+- **Call context and delivery**: `CallOptions` gains `Account`, `Request`, `Queue`, `Agent`, `StartedAt` (an RFC 3339 time), `Platform` (`CallPlatformAmazonConnect`, `CallPlatformGenesysCloud`, `CallPlatformNiceCXone`) and `PlatformCallID`. `CallStrategyData.Delivery` (`CallDelivery`: `ID`, `Status`) reports the companion-link send when Glide delivers it.
+- **Call risk**: `VerifyPhoneNumberResponse.Risk` and `StatusResponse.Risk` (`CallRisk`: `Score`, `Band`, `SettingsVersion`, and `Checks` of `CallRiskCheck`) on call sessions.
+- **Live-call reason** `number_not_supported` on `LiveCallInfo.Reason` (still a plain string).
+- **Companion device binding**: `PrepareRequest.DeviceBinding` (`CompanionDeviceBinding`, types `ecdsa_p256` and `token`). Forward the web SDK's `device_binding` unchanged on a desktop QR child prepare; without it a second scan of the same QR from the claiming browser gets 409 `QR_ALREADY_SCANNED`. Keys the SDK does not model are kept in `Extra` when the binding is decoded and sent back unchanged.
+- **Completion hint**: `PrepareResponse.CompletionHint` and `EligibilityResponse.CompletionHint` (`CompletionHint` constants); `PrepareOptions.BlockFailingNumbers` and `EligibilityRequest.Options.BlockFailingNumbers` refuse numbers whose last flow failed.
+- **Eligibility decline details**: `EligibilityResponse.Reason` (`EligibilityReason` constants), `CarrierCode`, `CarrierReason`.
+- **`Client.ReportStage`**: `POST /stage` with `StageRequest` (`CompanionStage` constants) and `StageResponse`.
+- `ClientInfo.Model` and `PlatformVersion`; `APIError.NetworkCheck` on a desktop parent's failed verify or get-phone.
+
 ## [3.2.1] - 2026-11-18
 
 ### Added

@@ -368,7 +368,7 @@ resp, err := client.ReportInvocation(ctx, &magicalauth.ReportInvocationRequest{
 
 ### Verify a caller on a phone call
 
-Prepare with `options.call.called_number` and `authentication_strategy` `call`, deliver the returned `data.url` to the caller's phone over your own SMS, RCS or IVR, poll `CheckStatus` for `stage` and `live_call`, then verify with `credential` set to the session key. `live_call.status` `active` means a recent call from the caller to the called number, not proof the call is still connected.
+Prepare with `options.call.called_number` and `authentication_strategy` `call`. Glide sends `data.url` to the caller's phone by RCS, falling back to SMS, and `data.delivery` reports that message's id and status. Without `data.delivery` Glide has not confirmed a send, though the message may still arrive; whether to deliver `data.url` yourself is your call, and doing so can duplicate it. Optional call context is `Account`, `Request`, `Queue`, `Agent`, `StartedAt` (RFC 3339 time), `Platform` (`amazon_connect`, `genesys_cloud`, `nice_cxone`) and `PlatformCallID`. Poll `CheckStatus` for `stage` and `live_call` until `stage` is `completed`, then verify with `credential` set to the session key. `live_call.status` `active` means a recent call from the caller to the called number, not proof the call is still connected. On call sessions, verify may return `Risk` (check for nil): score, band (`green`, `yellow`, `red`), settings version, and each check's outcome; status includes it once verify has scored the call.
 
 ```go
 prep, err := client.Prepare(ctx, &magicalauth.PrepareRequest{
@@ -388,10 +388,17 @@ var callData magicalauth.CallStrategyData
 if err := json.Unmarshal(prep.Data, &callData); err != nil {
     return err
 }
-// deliver callData.URL; poll for stage and live_call:
+// callData.Delivery == nil: Glide has not confirmed a send; deliver callData.URL per your resend policy.
 status, err := client.CheckStatus(ctx, prep.Session.SessionKey)
+for err == nil && status.Stage != "completed" && status.Stage != "failed" && status.Stage != "expired" {
+    time.Sleep(2 * time.Second)
+    status, err = client.CheckStatus(ctx, prep.Session.SessionKey)
+}
 if err != nil {
     return err
+}
+if status.Stage != "completed" {
+    return fmt.Errorf("call session %s", status.Stage)
 }
 verify, err := client.VerifyPhoneNumber(ctx, &magicalauth.VerifyPhoneNumberRequest{
     Session:    prep.Session,
@@ -400,8 +407,24 @@ verify, err := client.VerifyPhoneNumber(ctx, &magicalauth.VerifyPhoneNumberReque
 if err != nil {
     return err
 }
-_, _, _, _, _ = callData.URL, status.Stage, status.LiveCall, verify.Verified, verify.LiveCall
+_, _, _, _, _, _, _ = callData.URL, callData.Delivery, status.Stage, status.LiveCall, status.Risk, verify.LiveCall, verify.Risk
 ```
+
+### ReportStage
+
+Reports a companion (child) session's hand-off stage, one event per occurrence; number repeats with `Attempt`.
+
+```go
+resp, err := client.ReportStage(ctx, &magicalauth.StageRequest{
+    SessionID: childSessionID,
+    Stage:     magicalauth.CompanionStageHandoffShown,
+    Attempt:   1,
+})
+```
+
+### Companion device binding
+
+On a desktop QR child prepare (one with `Options.ParentSessionID`), forward the web SDK's `device_binding` unchanged in `PrepareRequest.DeviceBinding`. Without it, a second scan of the same QR from the browser that claimed it gets 409 `QR_ALREADY_SCANNED`.
 
 ## Error Handling
 

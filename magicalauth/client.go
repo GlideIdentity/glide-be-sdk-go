@@ -18,6 +18,7 @@ const (
 	pathGetPhone     = "/magic-auth/v2/auth/get-phone-number"
 	pathComplete     = "/magic-auth/v2/auth/complete"
 	pathReportInvoke = "/magic-auth/v2/auth/report-invocation"
+	pathStage        = "/magic-auth/v2/auth/stage"
 	pathStatus       = "/magic-auth/v2/auth/status/"
 	pathStatusPublic = "/public/status/"
 	pathDeleteKeys   = "/magic-auth/v2/auth/delete-passkeys"
@@ -236,6 +237,27 @@ func (c *Client) ReportInvocation(ctx context.Context, req *ReportInvocationRequ
 		return nil, err
 	}
 
+	return &resp, nil
+}
+
+// ReportStage reports one browser-observed hand-off stage of a companion (child)
+// session, for the transaction drill-down. Post one event per occurrence,
+// numbering repeats of the same stage with Attempt.
+func (c *Client) ReportStage(ctx context.Context, req *StageRequest, opts ...*RequestOptions) (*StageResponse, error) {
+	if err := c.validateStageRequest(req); err != nil {
+		return nil, err
+	}
+
+	c.logger.Debug("reporting stage", "session_id", req.SessionID, "stage", string(req.Stage))
+
+	var resp StageResponse
+	var reqOpts *RequestOptions
+	if len(opts) > 0 {
+		reqOpts = opts[0]
+	}
+	if err := c.doRequestOpts(ctx, http.MethodPost, pathStage, req, &resp, reqOpts); err != nil {
+		return nil, err
+	}
 	return &resp, nil
 }
 

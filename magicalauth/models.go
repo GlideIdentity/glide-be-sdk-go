@@ -1,6 +1,9 @@
 package magicalauth
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // UseCase represents the authentication use case.
 type UseCase string
@@ -108,6 +111,13 @@ type ClientInfo struct {
 	Platform string `json:"platform,omitempty"`
 	// PrivacyMode is the browsing privacy mode from the end-user's browser (optional).
 	PrivacyMode string `json:"privacy_mode,omitempty"`
+	// Model is the device model from the `model` UA client hint (optional).
+	// Forward it whenever the browser provides it: prepare and eligibility use
+	// it to hold back device models a carrier is currently failing on.
+	Model string `json:"model,omitempty"`
+	// PlatformVersion is the OS version from the `platformVersion` UA client
+	// hint (optional). Analytics only; never affects strategy selection.
+	PlatformVersion string `json:"platform_version,omitempty"`
 }
 
 // ConsentData contains user consent information.
@@ -157,6 +167,108 @@ type PrepareOptions struct {
 	// StepUp binds the session to Action; verify with Client.VerifyStepUp.
 	StepUp *StepUpOption `json:"step_up,omitempty"`
 	Call   *CallOptions  `json:"call,omitempty"`
+
+	// BlockFailingNumbers (verify only) refuses a number whose completion hint
+	// is CompletionHintFailing or CompletionHintClientUnsupported with 422
+	// CARRIER_NOT_ELIGIBLE, details.reason "number_recently_failed". Already on
+	// when the application has blocking enabled in the developer portal.
+	BlockFailingNumbers *bool `json:"block_failing_numbers,omitempty"`
+}
+
+// CompletionHint is how this customer's last flow for the number ended, on
+// eligibility and verify prepares that carry a phone number. A value outside
+// the constants below is kept as sent.
+type CompletionHint string
+
+const (
+	// CompletionHintProven means the last flow completed and verified.
+	CompletionHintProven CompletionHint = "proven"
+	// CompletionHintCarrierProven means the carrier verified the number but
+	// browser device binding has not completed.
+	CompletionHintCarrierProven CompletionHint = "carrier_proven"
+	// CompletionHintFailing means the last flow failed or was abandoned after handoff.
+	CompletionHintFailing CompletionHint = "failing"
+	// CompletionHintClientUnsupported means the last prepare was refused for
+	// private browsing or an unsupported browser.
+	CompletionHintClientUnsupported CompletionHint = "client_unsupported"
+	// CompletionHintUnknown means there is no usable record.
+	CompletionHintUnknown CompletionHint = "unknown"
+)
+
+// Values of CompanionDeviceBinding.Type.
+const (
+	CompanionDeviceBindingTypeECDSAP256 = "ecdsa_p256"
+	CompanionDeviceBindingTypeToken     = "token"
+)
+
+// CompanionDeviceBinding is proof that a desktop QR companion (child) prepare
+// comes from the browser that first claimed the parent session (the spec's
+// DeviceBinding). The web SDK sends it on prepares that carry
+// Options.ParentSessionID; forward it unchanged. A later child prepare for the
+// same parent proceeds only with the same binding; any other binding, or
+// none, gets 409 QR_ALREADY_SCANNED.
+//
+// Type selects the variant: CompanionDeviceBindingTypeECDSAP256 carries
+// PublicKey, Iat, Nonce and Signature; CompanionDeviceBindingTypeToken carries Token.
+type CompanionDeviceBinding struct {
+	V    int    `json:"v"`
+	Type string `json:"type"`
+	// PublicKey is base64url (no padding) of the 65-byte uncompressed P-256 point.
+	PublicKey string `json:"public_key,omitempty"`
+	// Iat is Unix seconds; must be within 120 seconds of the server clock.
+	Iat int64 `json:"iat,omitempty"`
+	// Nonce is base64url of 16 random bytes; each nonce is accepted once.
+	Nonce string `json:"nonce,omitempty"`
+	// Signature is base64url of the raw 64-byte r||s ECDSA SHA-256 signature
+	// over "glide-claim:v1|<parent_session_id>|<iat>|<nonce>".
+	Signature string `json:"signature,omitempty"`
+	// Token is base64url of 32 random bytes.
+	Token string `json:"token,omitempty"`
+
+	// Extra holds keys not modeled above; they are sent back unchanged so a
+	// newer browser binding survives forwarding through an older SDK.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+var companionDeviceBindingKeys = []string{"v", "type", "public_key", "iat", "nonce", "signature", "token"}
+
+func (b *CompanionDeviceBinding) UnmarshalJSON(data []byte) error {
+	type alias CompanionDeviceBinding
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	for _, k := range companionDeviceBindingKeys {
+		delete(all, k)
+	}
+	*b = CompanionDeviceBinding(a)
+	b.Extra = nil
+	if len(all) > 0 {
+		b.Extra = all
+	}
+	return nil
+}
+
+func (b CompanionDeviceBinding) MarshalJSON() ([]byte, error) {
+	type alias CompanionDeviceBinding
+	typed, err := json.Marshal(alias(b))
+	if err != nil || len(b.Extra) == 0 {
+		return typed, err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(typed, &all); err != nil {
+		return nil, err
+	}
+	for k, v := range b.Extra {
+		if !slices.Contains(companionDeviceBindingKeys, k) {
+			all[k] = v
+		}
+	}
+	return json.Marshal(all)
 }
 
 // PasskeyOption enables the passkey factor on prepare.
@@ -280,15 +392,62 @@ type DCQLCredentialMeta struct {
 	CredentialAuthorizationJWT string   `json:"credential_authorization_jwt"`
 }
 
+// CallDeliveryPolicy is who sends the companion link.
+type CallDeliveryPolicy string
+
+const (
+	CallDeliveryGlide    CallDeliveryPolicy = "glide"
+	CallDeliveryCustomer CallDeliveryPolicy = "customer"
+)
+
+// CallPlatform is the contact-center platform handling the call.
+type CallPlatform string
+
+const (
+	CallPlatformAmazonConnect CallPlatform = "amazon_connect"
+	CallPlatformGenesysCloud  CallPlatform = "genesys_cloud"
+	CallPlatformNiceCXone     CallPlatform = "nice_cxone"
+)
+
 // CallOptions configures a call authentication prepare.
 type CallOptions struct {
-	CalledNumber string `json:"called_number"`
+	CalledNumber   string             `json:"called_number"`
+	Delivery       CallDeliveryPolicy `json:"delivery,omitempty"`
+	Account        string             `json:"account,omitempty"`
+	Request        string             `json:"request,omitempty"`
+	Queue          string             `json:"queue,omitempty"`
+	Agent          string             `json:"agent,omitempty"`
+	StartedAt      string             `json:"started_at,omitempty"`
+	Platform       CallPlatform       `json:"platform,omitempty"`
+	PlatformCallID string             `json:"platform_call_id,omitempty"`
 }
 
 // CallStrategyData is returned when authentication_strategy is call.
 type CallStrategyData struct {
-	URL       string `json:"url"`
-	StatusURL string `json:"status_url"`
+	URL       string        `json:"url"`
+	StatusURL string        `json:"status_url"`
+	Delivery  *CallDelivery `json:"delivery,omitempty"`
+}
+
+// CallDelivery is the companion-link delivery id and status.
+type CallDelivery struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+// CallRisk is the contact-center risk score on a call session.
+type CallRisk struct {
+	Score           int             `json:"score"`
+	Band            string          `json:"band"`
+	SettingsVersion int             `json:"settings_version"`
+	Checks          []CallRiskCheck `json:"checks"`
+}
+
+// CallRiskCheck is one check in a CallRisk score.
+type CallRiskCheck struct {
+	Check   string `json:"check"`
+	Outcome string `json:"outcome"`
+	Points  int    `json:"points"`
 }
 
 // LiveCallInfo is the live-call check outcome on status and verify responses.
@@ -353,10 +512,35 @@ type DeviceInfo struct {
 // the SDK distinguish "omitted" from an empty struct and return a clear
 // ValidationError rather than an avoidable server 400.
 type EligibilityRequest struct {
-	PhoneNumber string      `json:"phone_number,omitempty"`
-	PLMN        *PLMN       `json:"plmn,omitempty"`
-	ClientInfo  *ClientInfo `json:"client_info,omitempty"`
+	PhoneNumber string              `json:"phone_number,omitempty"`
+	PLMN        *PLMN               `json:"plmn,omitempty"`
+	ClientInfo  *ClientInfo         `json:"client_info,omitempty"`
+	Options     *EligibilityOptions `json:"options,omitempty"`
 }
+
+// EligibilityOptions holds optional eligibility behaviour.
+type EligibilityOptions struct {
+	// BlockFailingNumbers answers Eligible=false with Reason
+	// EligibilityReasonNumberRecentlyFailed when the number's completion hint is
+	// CompletionHintFailing or CompletionHintClientUnsupported. Takes effect only
+	// with PhoneNumber. Already on when the application has blocking enabled in
+	// the developer portal.
+	BlockFailingNumbers *bool `json:"block_failing_numbers,omitempty"`
+}
+
+// EligibilityReason is why a number is ineligible: Glide's own bounded
+// vocabulary, never carrier wording (that is EligibilityResponse.CarrierReason).
+// A value outside the constants below is kept as sent.
+type EligibilityReason string
+
+const (
+	EligibilityReasonCarrierNotSupported       EligibilityReason = "carrier_not_supported"
+	EligibilityReasonNotMobile                 EligibilityReason = "not_mobile"
+	EligibilityReasonSubscriberNotEligible     EligibilityReason = "subscriber_not_eligible"
+	EligibilityReasonCarrierUnavailable        EligibilityReason = "carrier_unavailable"
+	EligibilityReasonIdentificationUnavailable EligibilityReason = "identification_unavailable"
+	EligibilityReasonNumberRecentlyFailed      EligibilityReason = "number_recently_failed"
+)
 
 // Requirements describes the device that completes an option (always the phone).
 // Typed fields cover the documented contract; Extra captures any future/unknown
@@ -414,6 +598,18 @@ type EligibilityResponse struct {
 	// response header. Quote it to Glide support. Empty from servers older than
 	// the release that added it.
 	RequestID string `json:"request_id,omitempty"`
+	// Reason is why the number is ineligible, when Eligible is false after a lookup.
+	Reason EligibilityReason `json:"reason,omitempty"`
+	// CompletionHint is how this customer's last flow for the number ended.
+	// Present when the request carries PhoneNumber.
+	CompletionHint CompletionHint `json:"completion_hint,omitempty"`
+	// CarrierCode is the declining carrier's own error code, verbatim. Present
+	// only on a decline by an integrated carrier that reports one. An open set:
+	// never switch on it exhaustively.
+	CarrierCode string `json:"carrier_code,omitempty"`
+	// CarrierReason is the carrier's short human-readable explanation of a
+	// decline. Free text for logs and support triage: never parse it or branch on it.
+	CarrierReason string `json:"carrier_reason,omitempty"`
 }
 
 // PrepareRequest is the request for preparing authentication.
@@ -439,6 +635,10 @@ type PrepareRequest struct {
 	// PublicKey is a base64-encoded x963 P-256 public key (65 bytes unencoded)
 	// for native device binding (SE/TEE). Only used for native link protocol sessions.
 	PublicKey string `json:"public_key,omitempty"`
+
+	// DeviceBinding is the companion claim binding from the web SDK; forward
+	// it unchanged on a child prepare.
+	DeviceBinding *CompanionDeviceBinding `json:"device_binding,omitempty"`
 }
 
 // PrepareResponse is the response from preparing authentication.
@@ -491,6 +691,10 @@ type PrepareResponse struct {
 	// PasskeyEnrolment is true when the prepare asked for passkeys and a carrier
 	// success on this session will return VerifyPhoneNumberResponse.PasskeyEnrolment.
 	PasskeyEnrolment bool `json:"passkey_enrolment,omitempty"`
+
+	// CompletionHint is how this customer's last flow for the number ended.
+	// Verify prepares with a phone number only.
+	CompletionHint CompletionHint `json:"completion_hint,omitempty"`
 }
 
 // VerifyPhoneNumberRequest is the request for verifying a phone number.
@@ -531,6 +735,7 @@ type VerifyPhoneNumberResponse struct {
 	SimSwap               *SimSwapInfo          `json:"sim_swap,omitempty"`
 	DeviceSwap            *DeviceSwapInfo       `json:"device_swap,omitempty"`
 	LiveCall              *LiveCallInfo         `json:"live_call,omitempty"`
+	Risk                  *CallRisk             `json:"risk,omitempty"`
 	NetworkCheck          *NetworkCheck         `json:"network_check,omitempty"`
 	PhoneNumberDetails    *PhoneNumberDetails   `json:"phone_number_details,omitempty"`
 	// VerificationRecord is the Glide-signed compact JWS of this result. Check it
@@ -609,6 +814,47 @@ type ReportInvocationResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// CompanionStage is a companion hand-off stage accepted by /stage. The server
+// rejects any other value, including carrier step names.
+type CompanionStage string
+
+const (
+	CompanionStageApproveClicked  CompanionStage = "approve_clicked"
+	CompanionStageHandoffShown    CompanionStage = "handoff_shown"
+	CompanionStageContinueClicked CompanionStage = "continue_clicked"
+	CompanionStageAppClipReturned CompanionStage = "appclip_returned"
+	CompanionStagePromptSlow      CompanionStage = "prompt_slow"
+	CompanionStageTabHidden       CompanionStage = "tab_hidden"
+	CompanionStageHandoffStalled  CompanionStage = "handoff_stalled"
+	CompanionStageInvokeRetry     CompanionStage = "invoke_retry"
+	CompanionStageHandoffClosed   CompanionStage = "handoff_closed"
+	CompanionStageDeclined        CompanionStage = "declined"
+	CompanionStageClientFailed    CompanionStage = "client_failed"
+	CompanionStageAppUnavailable  CompanionStage = "app_unavailable"
+)
+
+// StageRequest reports one browser-observed hand-off stage of a companion
+// (child) session.
+type StageRequest struct {
+	// SessionID is the child session key, the same field as report-invocation's.
+	SessionID string `json:"session_id"`
+	// Stage is the stage observed.
+	Stage CompanionStage `json:"stage"`
+	// Attempt is the 1-based occurrence index of this stage in the session, so
+	// repeats stay distinct.
+	Attempt int `json:"attempt"`
+	// Reason is an optional client error code (^[A-Za-z0-9_.:-]{1,64}$),
+	// recorded as the event's error code.
+	Reason string `json:"reason,omitempty"`
+}
+
+// StageResponse is the response from reporting a stage.
+type StageResponse struct {
+	Success    bool   `json:"success"`
+	SessionKey string `json:"session_key,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+}
+
 // StatusResponse is the response from checking session status.
 // Note: This endpoint does NOT expose phone_number or verification results directly.
 // Sensitive data is only returned via the protected verify/get-phone-number endpoints.
@@ -623,6 +869,7 @@ type StatusResponse struct {
 	ScannedAt      string                 `json:"scanned_at,omitempty"`
 	Stage          string                 `json:"stage,omitempty"`
 	LiveCall       *LiveCallInfo          `json:"live_call,omitempty"`
+	Risk           *CallRisk              `json:"risk,omitempty"`
 	Extra          map[string]interface{} `json:"extra,omitempty"` // Additional metadata (e.g., error reason)
 	// RequestID is the id of this request, the same value as the X-Request-ID
 	// response header. Quote it to Glide support. Empty from servers older than
@@ -713,16 +960,17 @@ type tokenResponse struct {
 
 // errorResponse is the internal error response from the API.
 type errorResponse struct {
-	Code       string         `json:"code"`
-	Message    string         `json:"message"`
-	Status     int            `json:"status,omitempty"`
-	RequestID  string         `json:"request_id,omitempty"`
-	SessionKey string         `json:"session_key,omitempty"`
-	Timestamp  string         `json:"timestamp,omitempty"`
-	TraceID    string         `json:"trace_id,omitempty"`
-	SpanID     string         `json:"span_id,omitempty"`
-	Service    string         `json:"service,omitempty"`
-	Details    map[string]any `json:"details,omitempty"`
+	Code         string         `json:"code"`
+	Message      string         `json:"message"`
+	Status       int            `json:"status,omitempty"`
+	RequestID    string         `json:"request_id,omitempty"`
+	SessionKey   string         `json:"session_key,omitempty"`
+	Timestamp    string         `json:"timestamp,omitempty"`
+	TraceID      string         `json:"trace_id,omitempty"`
+	SpanID       string         `json:"span_id,omitempty"`
+	Service      string         `json:"service,omitempty"`
+	Details      map[string]any `json:"details,omitempty"`
+	NetworkCheck *NetworkCheck  `json:"network_check,omitempty"`
 }
 
 // DeletePasskeysRequest selects the passkeys to delete: every one for PhoneNumber on Origin.
