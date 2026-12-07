@@ -173,6 +173,11 @@ type PrepareOptions struct {
 	// CARRIER_NOT_ELIGIBLE, details.reason "number_recently_failed". Already on
 	// when the application has blocking enabled in the developer portal.
 	BlockFailingNumbers *bool `json:"block_failing_numbers,omitempty"`
+
+	// WebhookURL makes the session async: verify may return a
+	// pending result (VerifyPhoneNumberResponse.IsPending) and the final result is delivered as a signed
+	// verification.completed webhook to this https URL (max 2048 chars).
+	WebhookURL string `json:"webhook_url,omitempty"`
 }
 
 // CompletionHint is how this customer's last flow for the number ended, on
@@ -724,8 +729,15 @@ const (
 
 // VerifyPhoneNumberResponse is the response from phone number verification.
 type VerifyPhoneNumberResponse struct {
+	// PhoneNumber and Verified are empty while Status is "pending".
 	PhoneNumber string `json:"phone_number"`
 	Verified    bool   `json:"verified"`
+	// Status is "pending" while an async session's result is not ready
+	// (HTTP 202); empty on a final result. See IsPending.
+	Status string `json:"status,omitempty"`
+	// RetryAfterMs is how long to wait before asking again, set while pending:
+	// retry_after_ms, else the Retry-After header, else 1000.
+	RetryAfterMs int `json:"retry_after_ms,omitempty"`
 	// Nonce is the session's prepare nonce, equal to the record's nonce claim.
 	// Empty from servers older than the release that added it.
 	Nonce string `json:"nonce,omitempty"`
@@ -758,6 +770,13 @@ type VerifyPhoneNumberResponse struct {
 	// PasskeyEnrolment carries WebAuthn creation options after a carrier
 	// verification on a prepare that asked for passkeys; forward it to the browser.
 	PasskeyEnrolment *PasskeyChallenge `json:"passkey_enrolment,omitempty"`
+}
+
+// IsPending reports whether this is a pending result of an async session
+// rather than a final one. Fetch the final result with Client.GetVerification
+// or Client.WaitForVerification, or receive it as a verification.completed webhook.
+func (r *VerifyPhoneNumberResponse) IsPending() bool {
+	return r.Status == verificationStatusPending
 }
 
 // GetPhoneNumberRequest is the request for retrieving a phone number.
@@ -870,6 +889,7 @@ type StatusResponse struct {
 	Stage          string                 `json:"stage,omitempty"`
 	LiveCall       *LiveCallInfo          `json:"live_call,omitempty"`
 	Risk           *CallRisk              `json:"risk,omitempty"`
+	NetworkCheck   *NetworkCheck          `json:"network_check,omitempty"`
 	Extra          map[string]interface{} `json:"extra,omitempty"` // Additional metadata (e.g., error reason)
 	// RequestID is the id of this request, the same value as the X-Request-ID
 	// response header. Quote it to Glide support. Empty from servers older than
@@ -944,6 +964,68 @@ type DesktopWaitResponse struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// VerificationResult is the outcome of an async verification, returned by
+// Client.GetVerification and Client.WaitForVerification and carried in a
+// verification.completed webhook. Status is approved, rejected, failed or
+// expired; GetVerification also returns "pending" with RetryAfterMs set.
+type VerificationResult struct {
+	SessionKey string `json:"session_key"`
+	Status     string `json:"status"`
+	// PhoneNumber is the verified number (tel:+E.164 in the record).
+	//
+	// Deprecated: read the sub claim of VerificationRecord (Record.Claims.Sub).
+	PhoneNumber string `json:"phone_number,omitempty"`
+	// Verified reports whether the phone number matched the device.
+	//
+	// Deprecated: read the verified claim of VerificationRecord.
+	Verified bool `json:"verified,omitempty"`
+	// Nonce is the session's prepare nonce.
+	//
+	// Deprecated: read the nonce claim of VerificationRecord.
+	Nonce string `json:"nonce,omitempty"`
+	// LiveCall is the live-call check outcome.
+	//
+	// Deprecated: read the live_call claim of VerificationRecord.
+	LiveCall *LiveCallInfo `json:"live_call,omitempty"`
+	// SimSwap is the SIM swap check outcome.
+	//
+	// Deprecated: read the sim_swap claim of VerificationRecord.
+	SimSwap *SimSwapInfo `json:"sim_swap,omitempty"`
+	// DeviceSwap is the device swap check outcome.
+	//
+	// Deprecated: read the device_swap claim of VerificationRecord.
+	DeviceSwap *DeviceSwapInfo `json:"device_swap,omitempty"`
+	// PhoneNumberDetails is the parsed phone number.
+	//
+	// Deprecated: read the phone_number_details claim of VerificationRecord.
+	PhoneNumberDetails *PhoneNumberDetails `json:"phone_number_details,omitempty"`
+	// BiometricVerification is the device biometric outcome.
+	//
+	// Deprecated: read the biometric_verification claim of VerificationRecord.
+	BiometricVerification BiometricVerification `json:"biometric_verification,omitempty"`
+	// VerificationRecord is the Glide-signed compact JWS of this result, signed
+	// fresh on every webhook attempt and every GET.
+	VerificationRecord string `json:"verification_record,omitempty"`
+	// VerificationRecordStatus is VerificationRecordStatusSigned or
+	// VerificationRecordStatusUnavailable.
+	VerificationRecordStatus string `json:"verification_record_status,omitempty"`
+	// Error says why the verification failed or expired; nil otherwise.
+	Error *ErrorResponse `json:"error,omitempty"`
+	// RetryAfterMs is how long to wait before asking again, set only when
+	// Status is "pending" (from the body, else the Retry-After header).
+	RetryAfterMs int `json:"retry_after_ms,omitempty"`
+	// Record holds the verified claims of VerificationRecord; nil when the
+	// result carries no record.
+	Record *VerifiedVerificationRecord `json:"-"`
+}
+
+// VerificationCompletedEvent is the payload of a verification.completed webhook.
+type VerificationCompletedEvent struct {
+	Type      string             `json:"type"`
+	Timestamp string             `json:"timestamp"`
+	Data      VerificationResult `json:"data"`
+}
+
 // BindingCookieOptions configures the device binding cookie.
 type BindingCookieOptions struct {
 	Domain string // Cookie domain (optional)
@@ -958,8 +1040,9 @@ type tokenResponse struct {
 	ExpiresIn   int    `json:"expires_in"`
 }
 
-// errorResponse is the internal error response from the API.
-type errorResponse struct {
+// ErrorResponse is the error body of the API, also carried as
+// VerificationResult.Error. Requests that fail return it as an *APIError.
+type ErrorResponse struct {
 	Code         string         `json:"code"`
 	Message      string         `json:"message"`
 	Status       int            `json:"status,omitempty"`
@@ -971,7 +1054,13 @@ type errorResponse struct {
 	Service      string         `json:"service,omitempty"`
 	Details      map[string]any `json:"details,omitempty"`
 	NetworkCheck *NetworkCheck  `json:"network_check,omitempty"`
+	// Retryable, when set, says whether to retry: true means start a new
+	// prepare and a new verification (never resend verify), false means do not retry.
+	Retryable *bool `json:"retryable,omitempty"`
 }
+
+// errorResponse is the name the package's tests use for ErrorResponse.
+type errorResponse = ErrorResponse
 
 // DeletePasskeysRequest selects the passkeys to delete: every one for PhoneNumber on Origin.
 type DeletePasskeysRequest struct {

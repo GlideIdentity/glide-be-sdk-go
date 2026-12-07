@@ -49,6 +49,9 @@ var (
 	// Device binding errors (SDK-side validation)
 	ErrDeviceBindingFailed  = errors.New("magicauth: device binding validation failed")
 	ErrMissingBindingCookie = errors.New("magicauth: binding cookie missing or invalid")
+
+	// ErrWebhookVerification matches every signature or payload error returned by Client.VerifyWebhook via errors.Is.
+	ErrWebhookVerification = errors.New("magicauth: webhook verification failed")
 )
 
 // ErrorCode represents API error codes.
@@ -77,6 +80,7 @@ const (
 	CodeRateLimitExceeded             ErrorCode = "RATE_LIMIT_EXCEEDED"
 	CodeInternalServerError           ErrorCode = "INTERNAL_SERVER_ERROR"
 	CodeServiceUnavailable            ErrorCode = "SERVICE_UNAVAILABLE"
+	CodeDeadlineExceeded              ErrorCode = "DEADLINE_EXCEEDED"
 
 	// SDK-side error codes for device binding
 	CodeDeviceBindingFailed  ErrorCode = "DEVICE_BINDING_FAILED"
@@ -136,6 +140,10 @@ type APIError struct {
 	// verify or get-phone, when the desktop prepare stamped NetworkOrigin.
 	// Nil on every other error.
 	NetworkCheck *NetworkCheck
+
+	// Retryable is the server's retry hint, nil when absent: true means start a
+	// new prepare and a new verification (never resend verify), false means do not retry.
+	Retryable *bool
 }
 
 // Error implements the error interface.
@@ -200,6 +208,18 @@ func (e *DesktopWaitError) Error() string {
 		e.Response.Message, e.Response.Retry, e.Response.SessionExpiresInSeconds)
 }
 
+// VerificationRestartRequiredError is returned by WaitForVerification when an
+// async verification failed or expired with a retryable error. The carrier
+// token is single-use: start a new prepare and a new verification.
+type VerificationRestartRequiredError struct {
+	Code    ErrorCode
+	Message string
+}
+
+func (e *VerificationRestartRequiredError) Error() string {
+	return fmt.Sprintf("magicauth: verification restart required: %s: %s", e.Code, e.Message)
+}
+
 // ErrVerificationRecord matches every *VerificationRecordError via errors.Is.
 var ErrVerificationRecord = errors.New("verification record invalid")
 
@@ -242,7 +262,7 @@ func recordError(code, message string) *VerificationRecordError {
 }
 
 // newAPIError creates an APIError from an error response.
-func newAPIError(resp *errorResponse, status int, retryAfter int) *APIError {
+func newAPIError(resp *ErrorResponse, status int, retryAfter int) *APIError {
 	code := ErrorCode(resp.Code)
 	details := flattenErrorDetails(resp.Details)
 	if retryAfter == 0 {
@@ -272,6 +292,7 @@ func newAPIError(resp *errorResponse, status int, retryAfter int) *APIError {
 		Details:      details,
 		RetryAfter:   retryAfter,
 		NetworkCheck: resp.NetworkCheck,
+		Retryable:    resp.Retryable,
 	}
 }
 

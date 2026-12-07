@@ -50,9 +50,10 @@ func checkRecordClaims(payload []byte, want recordExpectations) (*VerificationRe
 		return nil, err
 	}
 	verified, _ := jsonBool(obj["verified"])
+	nbf, _ := jsonInt(obj["nbf"])
 	r := newMemberReader(obj)
 	claims := &VerificationRecordClaims{
-		Ver: recordVersion, Iss: iss, Aud: aud, Iat: iat, Nbf: iat, Exp: exp, Verified: verified, SignOffs: signOffs,
+		Ver: recordVersion, Iss: iss, Aud: aud, Iat: iat, Nbf: nbf, Exp: exp, Verified: verified, SignOffs: signOffs,
 		Factors: factors, ActionHash: r.str("action_hash"),
 		Jti: r.str("jti"), Nonce: r.str("nonce"), UseCase: r.str("use_case"), Sub: r.str("sub"),
 		Origin: r.str("origin"), Strategy: r.str("strategy"),

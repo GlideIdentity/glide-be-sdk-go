@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-07
+
+### Changed
+
+- **Async verify**: on an async session (a `WebhookURL` is set) `VerifyPhoneNumber` returns a pending result instead of an error: `VerifyPhoneNumberResponse` gains `Status` (`"pending"`; empty on a final result), `SessionKey` and `RetryAfterMs` (from `retry_after_ms`, else `Retry-After`, else 1000), and `IsPending()`. `GetVerification`, `WaitForVerification` and `VerifyWebhook` are new.
+
 ## [3.3.0] - 2026-11-30
 
 ### Added

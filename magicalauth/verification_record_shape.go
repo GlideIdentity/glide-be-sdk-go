@@ -32,8 +32,8 @@ func checkClaimShape(obj recordObject, iat, exp int64) ([]VerificationRecordSign
 			return nil, nil, recordError(VerificationRecordCodeMalformed, name+" must be a string")
 		}
 	}
-	if nbf, ok := jsonInt(obj["nbf"]); !ok || nbf != iat {
-		return nil, nil, recordError(VerificationRecordCodeMalformed, "nbf must equal iat")
+	if nbf, ok := jsonInt(obj["nbf"]); !ok || nbf > iat {
+		return nil, nil, recordError(VerificationRecordCodeMalformed, "nbf must not be after iat")
 	}
 	if s, ok := jsonString(obj["use_case"]); !ok || s != recordUseCase {
 		return nil, nil, recordError(VerificationRecordCodeMalformed, "use_case must be "+recordUseCase)

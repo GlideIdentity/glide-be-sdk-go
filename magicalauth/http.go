@@ -67,13 +67,13 @@ func (c *Client) doRequestWithAuth(ctx context.Context, method, path, authHeader
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("execute request: %w", err)
+		return &transportError{op: "execute request", err: err}
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return &transportError{op: "read response", err: err}
 	}
 
 	c.logger.Debug("response", "status", resp.StatusCode, "path", path)
@@ -82,8 +82,21 @@ func (c *Client) doRequestWithAuth(ctx context.Context, method, path, authHeader
 		return c.parseErrorResponse(respBody, resp.StatusCode, resp.Header)
 	}
 
-	// HTTP 202: desktop wait — return typed error so the caller can decide to retry
+	// HTTP 202: an async verify still pending is a normal result; anything else is a desktop wait
 	if resp.StatusCode == http.StatusAccepted {
+		var probe struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(respBody, &probe); err != nil {
+			return fmt.Errorf("decode 202 response: %w", err)
+		}
+		if pending, ok := result.(*VerifyPhoneNumberResponse); ok && pending != nil && probe.Status == verificationStatusPending {
+			if err := json.Unmarshal(respBody, pending); err != nil {
+				return fmt.Errorf("decode 202 response: %w", err)
+			}
+			pending.RetryAfterMs = pendingRetryAfterMs(pending.RetryAfterMs, resp.Header)
+			return nil
+		}
 		var waitResp DesktopWaitResponse
 		if err := json.Unmarshal(respBody, &waitResp); err != nil {
 			return fmt.Errorf("decode 202 response: %w", err)
@@ -95,15 +108,29 @@ func (c *Client) doRequestWithAuth(ctx context.Context, method, path, authHeader
 		if err := json.Unmarshal(respBody, result); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
+		if r, ok := result.(interface{ receiveHeaders(http.Header) }); ok {
+			r.receiveHeaders(resp.Header)
+		}
 	}
 
 	return nil
 }
 
+// transportError is a failure to send a request or read its response
+// (network error, timeout); GetVerification retries it.
+type transportError struct {
+	op  string
+	err error
+}
+
+func (e *transportError) Error() string { return e.op + ": " + e.err.Error() }
+
+func (e *transportError) Unwrap() error { return e.err }
+
 // parseErrorResponse parses an error response from the API.
 func (c *Client) parseErrorResponse(body []byte, status int, headers http.Header) error {
 	// Try to parse as API error response
-	var errResp errorResponse
+	var errResp ErrorResponse
 	if err := json.Unmarshal(body, &errResp); err != nil {
 		// Couldn't parse - return generic error based on status
 		return c.genericError(status, string(body))
@@ -175,4 +202,16 @@ func retryAfterSecondsFromHeader(headers http.Header) int {
 		return 0
 	}
 	return v
+}
+
+// pendingRetryAfterMs is retryAfterMs when positive, else the Retry-After
+// header in milliseconds, else one second.
+func pendingRetryAfterMs(retryAfterMs int, headers http.Header) int {
+	if retryAfterMs > 0 {
+		return retryAfterMs
+	}
+	if v := retryAfterSecondsFromHeader(headers); v > 0 {
+		return v * 1000
+	}
+	return 1000
 }

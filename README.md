@@ -217,13 +217,41 @@ if err == nil && rec.Claims.Verified {
 - An empty record fails closed with `VerificationRecordCodeRecordUnavailable` (`RECORD_UNAVAILABLE`), so the response field can be passed straight in.
 - Records longer than 16 KiB are rejected as `MALFORMED` before decoding.
 - The other codes are `MALFORMED`, `DISALLOWED_HEADER`, `UNKNOWN_KEY`, `BAD_SIGNATURE`, `WRONG_ISSUER`, `WRONG_AUDIENCE` (`aud` must equal the expected audience, default your client ID), `EXPIRED`, `NOT_YET_VALID`, `NONCE_MISMATCH`, `ORIGIN_MISMATCH`, `UNSUPPORTED_VERSION` and `REVOKED_KEY`. Every failure is a `*VerificationRecordError` and matches `ErrVerificationRecord` with `errors.Is`.
-- Claims that break the v1 contract fail with `MALFORMED`: `ver` must be the string `"1.0"` (otherwise `UNSUPPORTED_VERSION`), `verified` a boolean, `jti`, `nonce` and `sub` (`tel:+E164`) non-empty strings, `nbf` equal to `iat`, `use_case` exactly `VerifyPhoneNumber`, `origin` (canonical device origin, `UNKNOWN` on Link) and `biometric_verification` strings, `exp` 1 to 60 s after `iat`, and `sign_offs` an array of entries with non-empty `role`, `signer` and `status` (`unavailable` with a `reason`, or `present` with `format` and `token`), exactly one of them a `carrier` entry signed `carrier:<id>`. Optional `strategy` (`TS_43`, `LINK`, `DESKTOP__TS_43`, `DESKTOP__LINK`, `DESKTOP`, `PASSKEY`, `CALL__TS_43`, `CALL__LINK`, `CALL`), `phone_number_details`, `carrier` (`{id, name, mvno}`), `sim_swap`, `device_swap` and `live_call` are accepted when present; a wrong JSON type, a `carrier` without a non-empty string `id`, or a `carrier.id` that does not match the carrier sign-off signer (`carrier:<id>`), is `MALFORMED`. Record `sim_swap` / `device_swap` carry `age_band` `{from, to}` in hours (`-1` unknown) and omit `checked_at` — `iat` is the authoritative check time.
+- Claims that break the v1 contract fail with `MALFORMED`: `ver` must be the string `"1.0"` (otherwise `UNSUPPORTED_VERSION`), `verified` a boolean, `jti`, `nonce` and `sub` (`tel:+E164`) non-empty strings, `nbf` not after `iat` (earlier on a record signed again), `use_case` exactly `VerifyPhoneNumber`, `origin` (canonical device origin, `UNKNOWN` on Link) and `biometric_verification` strings, `exp` 1 to 60 s after `iat`, and `sign_offs` an array of entries with non-empty `role`, `signer` and `status` (`unavailable` with a `reason`, or `present` with `format` and `token`), exactly one of them a `carrier` entry signed `carrier:<id>`. Optional `strategy` (`TS_43`, `LINK`, `DESKTOP__TS_43`, `DESKTOP__LINK`, `DESKTOP`, `PASSKEY`, `CALL__TS_43`, `CALL__LINK`, `CALL`), `phone_number_details`, `carrier` (`{id, name, mvno}`), `sim_swap`, `device_swap` and `live_call` are accepted when present; a wrong JSON type, a `carrier` without a non-empty string `id`, or a `carrier.id` that does not match the carrier sign-off signer (`carrier:<id>`), is `MALFORMED`. Record `sim_swap` / `device_swap` carry `age_band` `{from, to}` in hours (`-1` unknown) and omit `checked_at` — `nbf` is the authoritative check time (`iat` moves forward each time the record is signed again).
 - Keys come only from `<baseURL>/.well-known/us/jwks.json` (it carries both regions' record keys), cached per `Cache-Control` (300 s default); nothing in the token picks a URL. Only Glide's record-signing kids are accepted. Glide keeps a retired record key published for at least 90 days (the default `MaxAuditAge`); a record whose key has since been unpublished fails `UNKNOWN_KEY`, even with `AllowExpired`.
 - Set `ExpectedAudience` to the record audience you configured in the developer portal (empty checks your client ID). To pin the device origin, set `ExpectedOrigin` (a list): the record's canonical `origin` must equal one entry exactly, else `ORIGIN_MISMATCH`; Link records carry `UNKNOWN`, so leave `UNKNOWN` out of the list to reject them.
 - To audit a stored record after `exp`, set `AllowExpired`; `iat` must still be within `MaxAuditAge` (90 days by default) and revoked kids (`RevokedKIDs` plus the built-in list) are always rejected. `Issuer` overrides the expected `iss` (default: the base URL).
 - In v1 `Claims.SignOffs` holds one `carrier` entry with status `unavailable`; `SignOffResults` reports it as `unavailable`, and a present sign-off would be reported `unverified`, never trusted.
 - `ctx` bounds the JWKS fetch. A fetch that ends because `ctx` was cancelled fails with `UNKNOWN_KEY` without starting the 60 s refresh backoff that a real fetch failure does.
 - `Claims.Factors` lists the factors that passed (`["carrier"]` when the record omits `factors`, `["passkey","carrier"]` on a verified step-up, `["passkey"]` on a passkey sign-in). A passkey-only record has no carrier sign-off; any other record needs exactly one. `Claims.ActionHash` is set only on a verified step-up.
+
+### Async verification (webhook)
+
+On an async session (webhook URL in the developer portal, or `PrepareOptions.WebhookURL`), `VerifyPhoneNumber` may return a result with `IsPending()` true: only `SessionKey` and `RetryAfterMs` (the server's delay) are set. Never resend verify. Read the result from the webhook or by polling:
+
+```go
+resp, err := client.VerifyPhoneNumber(ctx, req)
+if err == nil && resp.IsPending() {
+    // answer HTTP 202 with only the pending fields; resp would also serialize "verified": false
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(http.StatusAccepted)
+    json.NewEncoder(w).Encode(map[string]any{
+        "status": resp.Status, "session_key": resp.SessionKey, "retry_after_ms": resp.RetryAfterMs,
+    })
+    return
+}
+event, err := client.VerifyWebhook(ctx, webhookSecret, body, r.Header) // HMAC + record checked
+result, err := client.WaitForVerification(ctx, sessionKey, 15*time.Second)
+var restart *magicalauth.VerificationRestartRequiredError
+if errors.As(err, &restart) {
+    // retryable failure (e.g. DEADLINE_EXCEEDED): start a new Prepare
+}
+if err == nil && result.Record != nil {
+    fmt.Println(result.Status, result.Record.Claims.Sub)
+}
+```
+
+`GetVerification` returns one read (`Status` `"pending"` with `RetryAfterMs`, or final) and retries network errors and 5xx up to 3 attempts. The unsigned mirror fields on `VerificationResult` are deprecated in favour of `Record.Claims`.
 
 ### Step-up (passkey + carrier)
 

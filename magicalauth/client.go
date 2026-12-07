@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // API paths
@@ -22,6 +24,7 @@ const (
 	pathStatus       = "/magic-auth/v2/auth/status/"
 	pathStatusPublic = "/public/status/"
 	pathDeleteKeys   = "/magic-auth/v2/auth/delete-passkeys"
+	pathVerification = "/magic-auth/v2/auth/verifications/"
 )
 
 // Client is the Magic Auth API client.
@@ -144,6 +147,12 @@ func (c *Client) Prepare(ctx context.Context, req *PrepareRequest, opts ...*Requ
 // hasn't completed authentication yet. In that case a *DesktopWaitError is returned.
 // The caller should inspect its Retry and SessionExpiresInSeconds fields to decide
 // whether to re-issue the same request.
+//
+// For async sessions (a webhook URL is configured), a pending result
+// (IsPending, with SessionKey and RetryAfterMs) is returned when the result is
+// not ready yet; the final result arrives later as a verification.completed
+// webhook (see VerifyWebhook) or via GetVerification and WaitForVerification.
+// The POST is never retried.
 func (c *Client) VerifyPhoneNumber(ctx context.Context, req *VerifyPhoneNumberRequest, opts ...*RequestOptions) (*VerifyPhoneNumberResponse, error) {
 	if err := c.validateVerifyRequest(req); err != nil {
 		return nil, err
@@ -322,6 +331,110 @@ func (c *Client) CheckStatusPublic(ctx context.Context, sessionKey string, opts 
 
 	c.logger.Debug("public status retrieved", "status", resp.Status)
 	return &resp, nil
+}
+
+// GetVerification fetches the result of an async verification. Use it as a
+// fallback when the verification.completed webhook did not arrive. Results are
+// kept for 24 hours; sync sessions return ErrSessionNotFound.
+//
+// A result that is not ready yet comes back with Status "pending" and
+// RetryAfterMs set. Network errors, timeouts and HTTP 5xx are retried, at most
+// 3 attempts in total. When the result carries a verification record it is
+// checked with VerifyVerificationRecord and its claims are returned in Record;
+// a record that fails the check is returned as a *VerificationRecordError.
+func (c *Client) GetVerification(ctx context.Context, sessionKey string, opts ...*RequestOptions) (*VerificationResult, error) {
+	if sessionKey == "" {
+		return nil, ErrMissingSessionKey
+	}
+
+	c.logger.Debug("getting verification", "session_key", sessionKey)
+
+	var resp VerificationResult
+	var reqOpts *RequestOptions
+	if len(opts) > 0 {
+		reqOpts = opts[0]
+	}
+	err := withRetry(ctx, time.Time{}, getVerificationAttempts, func() (bool, time.Duration, error) {
+		resp = VerificationResult{}
+		err := c.doRequestOpts(ctx, http.MethodGet, pathVerification+url.PathEscape(sessionKey), nil, &resp, reqOpts)
+		return isTransient(err), 0, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.VerificationRecord != "" {
+		record, err := c.VerifyVerificationRecord(ctx, resp.VerificationRecord, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp.Record = record
+	}
+
+	c.logger.Debug("verification retrieved", "status", resp.Status)
+	return &resp, nil
+}
+
+// WaitForVerification polls GetVerification, waiting the server-given delay
+// between polls, until the async verification reaches a final status or
+// timeout elapses. It returns approved and rejected results. A failed or
+// expired result returns a *VerificationRestartRequiredError when its error is
+// retryable (start a new prepare), else the *APIError for its error. When
+// timeout elapses first it returns an error wrapping context.DeadlineExceeded.
+// A final failure is never retried.
+func (c *Client) WaitForVerification(ctx context.Context, sessionKey string, timeout time.Duration) (*VerificationResult, error) {
+	var result *VerificationResult
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	timedOut := fmt.Errorf("magicauth: wait for verification %s: %w", sessionKey, context.DeadlineExceeded)
+	err := withRetry(ctx, time.Now().Add(timeout), 0, func() (bool, time.Duration, error) {
+		r, err := c.GetVerification(ctx, sessionKey)
+		if err != nil {
+			return false, 0, err
+		}
+		if r.Status == verificationStatusPending {
+			return true, time.Duration(r.RetryAfterMs) * time.Millisecond, timedOut
+		}
+		result = r
+		return false, 0, nil
+	})
+	if err != nil {
+		if parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, timedOut
+		}
+		return nil, err
+	}
+	switch result.Status {
+	case "approved", "rejected":
+		return result, nil
+	}
+	errResp := result.Error
+	if errResp == nil {
+		errResp = &ErrorResponse{Code: string(CodeInternalServerError), Message: "verification " + result.Status}
+	}
+	if errResp.Retryable != nil && *errResp.Retryable {
+		return nil, &VerificationRestartRequiredError{Code: ErrorCode(errResp.Code), Message: errResp.Message}
+	}
+	return nil, newAPIError(errResp, errResp.Status, 0)
+}
+
+const (
+	verificationStatusPending = "pending"
+	getVerificationAttempts   = 3
+)
+
+// receiveHeaders fills RetryAfterMs of a pending result from the Retry-After header.
+func (r *VerificationResult) receiveHeaders(headers http.Header) {
+	if r.Status == verificationStatusPending && r.RetryAfterMs == 0 {
+		r.RetryAfterMs = retryAfterSecondsFromHeader(headers) * 1000
+	}
+}
+
+// isTransient reports whether err is a network error, timeout or HTTP 5xx.
+func isTransient(err error) bool {
+	var transport *transportError
+	var apiErr *APIError
+	return errors.As(err, &transport) || (errors.As(err, &apiErr) && apiErr.Status >= http.StatusInternalServerError)
 }
 
 // maskPhone masks a phone number for logging (e.g., +1415***1234).

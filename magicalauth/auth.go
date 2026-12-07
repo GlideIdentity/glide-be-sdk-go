@@ -90,13 +90,13 @@ func (tm *TokenManager) fetchToken(ctx context.Context) (string, error) {
 
 	resp, err := tm.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("execute token request: %w", err)
+		return "", &transportError{op: "execute token request", err: err}
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("read token response: %w", err)
+		return "", &transportError{op: "read token response", err: err}
 	}
 
 	if resp.StatusCode >= 400 {
